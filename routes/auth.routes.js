@@ -165,15 +165,38 @@ router.post('/reset-password', async (req, res) => {
   }
 });
 
-// 5. UPDATE TOKEN
+// ==========================================
+// 5. UPDATE TOKEN (VERSIÓN LOCAL - SIN ESQUEMA DORMI)
+// ==========================================
 router.post('/update-token', async (req, res) => {
-    const { usuarioID, token } = req.body;
+    // 1. Recibir datos: Flutter manda 'matricula' y 'fcmToken'
+    // Usamos || por si acaso mandas 'usuarioID' en pruebas de Postman
+    const matricula = req.body.matricula || req.body.usuarioID;
+    const fcmToken = req.body.fcmToken || req.body.token;
+
+    console.log(`[LOCAL] Intentando guardar token para: ${matricula}`);
+
+    if (!matricula || !fcmToken) {
+        console.log('⚠️ Faltan datos en la petición');
+        return res.status(400).json({ success: false, message: 'Faltan datos (matricula o token)' });
+    }
+
     try {
         const pool = await getConnection();
-        await pool.request().input('UsuarioID', sql.VarChar, usuarioID).input('Token', sql.VarChar, token)
+
+        // 2. Consulta SQL SIMPLE (Sin 'dormi.')
+        await pool.request()
+            .input('UsuarioID', sql.VarChar, matricula)
+            .input('Token', sql.VarChar, fcmToken)
             .query('UPDATE Usuarios SET FCMToken = @Token WHERE UsuarioID = @UsuarioID');
-        res.json({ success: true });
-    } catch (e) { res.status(500).send('Error'); }
+        
+        console.log(`✅ Token guardado en BD Local para ${matricula}`);
+        res.json({ success: true, message: 'Token actualizado correctamente' });
+
+    } catch (error) {
+        console.error('❌ Error guardando token en local:', error);
+        res.status(500).json({ success: false, message: 'Error interno del servidor' });
+    }
 });
 
 export default router;

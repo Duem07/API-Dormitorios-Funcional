@@ -1,10 +1,19 @@
-import { Router } from 'express';
+import { json, Router } from 'express';
 import { getConnection } from '../db.js';
 import sql from 'mssql';
+import multer from 'multer';
+import { subirImagen} from '../services/cloydinary.service.js';
+import { enviarNotificacion } from '../services/notification.service.js';
 
 const router = Router();
 
-// 1. Obtener DETALLE de limpieza (Corregido con LEFT JOIN)
+//configuracion de multer
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 *1024}// limite de 5MB
+});
+
+// 1. Obtener DETALLE de limpieza
 router.get('/detalle/:idCuarto', async (req, res) => {
   const { idCuarto } = req.params;
   try {
@@ -13,7 +22,7 @@ router.get('/detalle/:idCuarto', async (req, res) => {
       .input('IdCuarto', sql.Int, idCuarto)
       .query(`
         SELECT TOP 1
-          L.IdLimpieza, L.Fecha, L.OrdenGeneral, L.Disciplina, L.TotalFinal,
+          L.IdLimpieza, L.Fecha, L.OrdenGeneral, L.Disciplina, L.TotalFinal, L.UrlFoto,
           E.NombreCompleto AS EvaluadoPor, 
           C.NumeroCuarto,
           (SELECT SUM(Calificacion) FROM LimpiezaDetalle WHERE IdLimpieza = L.IdLimpieza) as Subtotal
@@ -47,24 +56,46 @@ router.get('/detalle/:idCuarto', async (req, res) => {
   }
 });
 
-// 2. REGISTRAR Limpieza
-router.post('/registrar', async (req, res) => {
+// 2. REGISTRAR Limpieza (CON NOTIFICACIONES PUSH)
+router.post('/registrar', upload.single('evidencia'), async (req, res) => {
   const { idCuarto, evaluadoPor, detallesMatutinos, ordenGeneral, disciplina, observaciones } = req.body;
   
-  if (!idCuarto || !evaluadoPor || !Array.isArray(detallesMatutinos) || detallesMatutinos.length === 0 || ordenGeneral === undefined || disciplina === undefined) {
+  // Parseamos detallesMatutinos ya que Multer lo recibe como string JSON desde Flutter
+  let criteriosArray = [];
+  try {
+    criteriosArray = typeof detallesMatutinos === 'string' ? JSON.parse(detallesMatutinos) : detallesMatutinos;
+  } catch (e) {
+    return res.status(400).json({ success: false, message: 'Formato de criterios inválido.' });
+  }
+
+  if (!idCuarto || !evaluadoPor || !Array.isArray(criteriosArray) || criteriosArray.length === 0) {
     return res.status(400).json({ success: false, message: 'Faltan parámetros requeridos.' });
   }
   
   const pool = await getConnection();
   const transaction = pool.transaction(); 
+  
   try {
+    let urlFotoCloudinary = null;
+    let publicIdCloudinary = null;
+
+    // 1. Subida a Cloudinary si existe archivo
+    if (req.file) {
+      try {
+        const uploadResult = await subirImagen(req.file.buffer);
+        urlFotoCloudinary = uploadResult.url;
+        publicIdCloudinary = uploadResult.publicId; // ID necesario para que SISTEMA lo borre en 7 días
+      } catch (cloudErr) {
+        console.error(" Error subiendo a Cloudinary:", cloudErr);
+      }
+    }
+
     await transaction.begin();
     
-    // Calcular totales
-    const subtotal = detallesMatutinos.reduce((acc, item) => acc + (parseInt(item.calificacion, 10) || 0), 0);
+    const subtotal = criteriosArray.reduce((acc, item) => acc + (parseInt(item.calificacion, 10) || 0), 0);
     const totalFinal = subtotal + (parseInt(ordenGeneral, 10) || 0) + (parseInt(disciplina, 10) || 0);
     
-    // Insertar Cabecera
+    // 2. Insertar Cabecera incluyendo UrlFoto y PublicIdFoto
     const limpiezaResult = await new sql.Request(transaction)
       .input('IdCuarto', sql.Int, idCuarto)
       .input('Fecha', sql.DateTime, new Date())
@@ -73,19 +104,18 @@ router.post('/registrar', async (req, res) => {
       .input('OrdenGeneral', sql.Int, ordenGeneral)
       .input('Disciplina', sql.Int, disciplina)
       .input('TotalFinal', sql.Int, totalFinal)
+      .input('UrlFoto', sql.VarChar(sql.MAX), urlFotoCloudinary)
+      .input('PublicIdFoto', sql.VarChar(100), publicIdCloudinary)
       .query(`
-        INSERT INTO Limpieza (IdCuarto, Fecha, EvaluadoPorMatricula, Observaciones, OrdenGeneral, Disciplina, TotalFinal)
+        INSERT INTO Limpieza (IdCuarto, Fecha, EvaluadoPorMatricula, Observaciones, OrdenGeneral, Disciplina, TotalFinal, UrlFoto, PublicIdFoto)
         OUTPUT INSERTED.IdLimpieza
-        VALUES (@IdCuarto, @Fecha, @EvaluadoPorMatricula, @Observaciones, @OrdenGeneral, @Disciplina, @TotalFinal)
+        VALUES (@IdCuarto, @Fecha, @EvaluadoPorMatricula, @Observaciones, @OrdenGeneral, @Disciplina, @TotalFinal, @UrlFoto, @PublicIdFoto)
       `);
       
     const idLimpieza = limpiezaResult.recordset[0].IdLimpieza;
     
-    // Insertar Detalles
-    for (const detalle of detallesMatutinos) {
-       if (detalle.idCriterio === undefined || detalle.calificacion === undefined) {
-           throw new Error('Cada detalle debe tener idCriterio y calificacion.');
-       }
+    // 3. Insertar Detalles
+    for (const detalle of criteriosArray) {
       await new sql.Request(transaction)
         .input('IdLimpieza', sql.Int, idLimpieza)
         .input('IdCriterio', sql.Int, detalle.idCriterio)
@@ -94,11 +124,29 @@ router.post('/registrar', async (req, res) => {
     }
     
     await transaction.commit();
-    res.status(201).json({ success: true, message: 'Limpieza registrada exitosamente', idLimpieza });
+
+    // 4. Notificaciones Push a los estudiantes del cuarto
+    try {
+        const resultEstudiantes = await pool.request()
+            .input('IdCuarto', sql.Int, idCuarto)
+            .query("SELECT Matricula FROM Estudiantes WHERE IdCuarto = @IdCuarto");
+
+        resultEstudiantes.recordset.forEach(estudiante => {
+            enviarNotificacion(
+                estudiante.Matricula,
+                " Limpieza Calificada",
+                `Tu cuarto ha sido evaluado hoy con ${totalFinal} puntos.`
+            );
+        });
+    } catch (errNotif) {
+        console.error(" Error en notificaciones:", errNotif);
+    }
+
+    res.status(201).json({ success: true, message: 'Limpieza registrada exitosamente', idLimpieza, urlFoto: urlFotoCloudinary });
   } catch (error) {
-    await transaction.rollback();
-    console.error("Error en POST /registrar:", error);
-    res.status(500).json({ success: false, message: 'Error al registrar la limpieza', error: error.message });
+    if (transaction) await transaction.rollback();
+    console.error(" Error en POST /registrar:", error);
+    res.status(500).json({ success: false, message: 'Error al registrar', error: error.message });
   }
 });
 
@@ -114,7 +162,7 @@ router.get('/criterios', async (req, res) => {
   }
 });
 
-// 4. Obtener CUARTOS CON CALIFICACIÓN (Esta es la que te faltaba)
+// 4. Obtener CUARTOS CON CALIFICACIÓN
 router.get('/cuartos-con-calificacion', async (req, res) => {
   try {
     const pool = await getConnection();
@@ -142,7 +190,7 @@ router.get('/cuartos-con-calificacion', async (req, res) => {
   }
 });
 
-// 5. HISTORIAL (Corregido con LEFT JOIN)
+// 5. HISTORIAL
 router.get('/historial/:idCuarto', async (req, res) => {
   const { idCuarto } = req.params;
   try {
@@ -159,19 +207,17 @@ router.get('/historial/:idCuarto', async (req, res) => {
     res.json({ success: true, data: result.recordset });
   } catch (error) {
      console.error("Error en GET /historial/:idCuarto:", error);
-    res.status(500).json({ success: false, message: 'Error al obtener historial', error: error.message });
+     res.status(500).json({ success: false, message: 'Error al obtener historial', error: error.message });
   }
 });
 
-// RUTA CLAVE: OBTENER ESTADÍSTICAS (Con Lógica Manual de Cortes + Sábados)
+// 6. OBTENER ESTADÍSTICAS
 router.get('/estadisticas/generales', async (req, res) => {
   const { idSemestre } = req.query;
 
   try {
     const pool = await getConnection();
-    
-    // 1. Averiguar Fechas del Semestre
-    let fechaInicioSemestre = '2025-01-01'; // Fallback
+    let fechaInicioSemestre = '2026-01-01'; 
     
     if (idSemestre) {
         const sem = await pool.request().input('Id', sql.Int, idSemestre).query("SELECT FechaInicio FROM Semestres WHERE IdSemestre = @Id");
@@ -181,8 +227,6 @@ router.get('/estadisticas/generales', async (req, res) => {
         if (sem.recordset.length > 0) fechaInicioSemestre = sem.recordset[0].FechaInicio;
     }
 
-    // 2. Averiguar el ÚLTIMO CORTE MANUAL (Para saber desde dónde contar)
-    // Buscamos el corte más reciente que haya ocurrido DENTRO de este semestre
     const cortes = await pool.request()
       .input('FechaSemestre', sql.DateTime, fechaInicioSemestre)
       .query(`
@@ -192,24 +236,10 @@ router.get('/estadisticas/generales', async (req, res) => {
         ORDER BY FechaCorte DESC
       `);
 
-    // Definir rangos:
-    // Rango "En Curso" (Lo nuevo): Desde el último corte hasta HOY.
-    // Si no ha habido cortes en este semestre, empieza desde el inicio del semestre.
-    let inicioEnCurso = (cortes.recordset.length > 0) 
-        ? cortes.recordset[0].FechaCorte 
-        : fechaInicioSemestre;
-    
-    // Rango "Publicado" (Lo viejo): El periodo anterior cerrado (para que los alumnos vean su nota final)
-    // Si hubo corte, es desde el corte anterior (o inicio semestre) hasta el corte reciente.
-    let inicioPublicado = (cortes.recordset.length > 1) 
-        ? cortes.recordset[1].FechaCorte 
-        : fechaInicioSemestre;
-        
-    let finPublicado = (cortes.recordset.length > 0) 
-        ? cortes.recordset[0].FechaCorte 
-        : new Date(); // Si no hay cortes, publicado muestra lo actual
+    let inicioEnCurso = (cortes.recordset.length > 0) ? cortes.recordset[0].FechaCorte : fechaInicioSemestre;
+    let inicioPublicado = (cortes.recordset.length > 1) ? cortes.recordset[1].FechaCorte : fechaInicioSemestre;
+    let finPublicado = (cortes.recordset.length > 0) ? cortes.recordset[0].FechaCorte : new Date();
 
-    // 3. Query Maestra (Con filtro de Sábados)
     const queryBase = (fechaIni, fechaFin) => `
       SELECT 
         ISNULL(P.Nombre, 'Sin Pasillo') AS Pasillo,
@@ -219,7 +249,6 @@ router.get('/estadisticas/generales', async (req, res) => {
       LEFT JOIN Pasillos P ON C.IdPasillo = P.IdPasillo
       WHERE L.Fecha > '${new Date(fechaIni).toISOString()}' 
         AND L.Fecha <= '${new Date(fechaFin).toISOString()}'
-        -- EXCLUIR SÁBADOS (0=Dom... 6=Sab)
         AND ((DATEPART(dw, L.Fecha) + @@DATEFIRST - 1) % 7) != 6 
       GROUP BY P.Nombre
       ORDER BY Promedio DESC
@@ -231,8 +260,8 @@ router.get('/estadisticas/generales', async (req, res) => {
     res.json({
       success: true,
       data: {
-        enCurso: statsEnCurso.recordset,     // Esto ve el PRECEPTOR (se resetea al cortar)
-        publicadas: statsPublicadas.recordset, // Esto ven los ALUMNOS (resultado fijo)
+        enCurso: statsEnCurso.recordset,
+        publicadas: statsPublicadas.recordset,
         ultimoCorte: inicioEnCurso
       }
     });
@@ -243,7 +272,7 @@ router.get('/estadisticas/generales', async (req, res) => {
   }
 });
 
-// RUTA: REALIZAR CORTE (El botón manual)
+// 7. REALIZAR CORTE
 router.post('/realizar-corte', async (req, res) => {
   const { realizadoPor } = req.body; 
   try {
@@ -259,11 +288,10 @@ router.post('/realizar-corte', async (req, res) => {
   }
 });
 
-//A. NUEVA RUTA: Obtener lista de semestres para el filtro
+// 8. OBTENER SEMESTRES
 router.get('/semestres-lista', async (req, res) => {
   try {
     const pool = await getConnection();
-    // Traemos todos los semestres ordenados del más reciente al más antiguo
     const result = await pool.request().query(`
       SELECT IdSemestre, Nombre, Activo FROM Semestres ORDER BY IdSemestre DESC
     `);
@@ -272,4 +300,5 @@ router.get('/semestres-lista', async (req, res) => {
     res.status(500).json({ success: false, error: error.message });
   }
 }); 
+
 export default router;
